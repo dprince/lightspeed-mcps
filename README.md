@@ -14,6 +14,7 @@ Current tools are:
 - Dynamic credentials via HTTP headers — no credentials stored on disk required
 - Static credentials from standard filesystem locations (`clouds.yaml`, `kubeconfig`)
 - Bearer token authentication for the MCP transport layer
+- Optional Kubernetes ServiceAccount token authentication (TokenReview) with a caller allow-list
 - DNS rebinding protection (mitigates CVE-2025-49596)
 - Multi-worker support via stateless HTTP
 - Configurable process pool for concurrent command execution
@@ -77,11 +78,12 @@ For `openshift-cli` the headers are:
 
 The configuration file is currently hardcoded to be `./config.yaml` (a different location can be defined using `RHOS_MCPS_CONFIG` environmental variable) and if you want to see a valid configuration file the repository includes a [sample configuration](config.yaml.sample).
 
-The configuration file has 4 sections:
+The configuration file has these sections:
 - General
 - OpenStack
 - OpenShift
 - MCP Security
+- Caller Authentication (`auth`)
 
 ## General
 - `ip`: IP address the server will bind to. Default `127.0.0.1`.
@@ -104,6 +106,55 @@ These go under the `mcp_transport_security` key:
 With the exception of the `token` field the rest comes from the [Anthropic MCP SDK](https://github.com/modelcontextprotocol/python-sdk).
 
 For example the DNS rebinding protection was introduced by Anthropic to mitigate critical RCE vulnerabilities (e.g., CVE-2025-49596). The protection restricts unauthorized local service access by verifying Origin and Host headers, requiring session tokens, and blocking malicious DNS-to-localhost mappings.
+
+## Caller Authentication
+
+These go under the `auth` key. When enabled, every request (except `GET /health`, which exposes no tools) must carry an audience-scoped Kubernetes ServiceAccount token in `Authorization: Bearer <token>`. The server validates it with a `TokenReview` against the kube-apiserver and checks that the resulting username is on the allow-list. This is how the MCP sidecar of an `OpenStackClient` pod accepts calls only from allow-listed `OpenStackAssistant` ServiceAccounts, whose `mcp-auth-proxy` sidecar injects the token.
+
+- `enabled`: Require caller authentication. Default `false`, which keeps the existing behaviour.
+- `type`: Authentication type. Only `kubernetes_tokenreview` is supported. Default `kubernetes_tokenreview`.
+- `token_review_audience`: Audience the token must be bound to, for example `<client>-mcp.<namespace>.svc`. Required when enabled.
+- `allowed_service_accounts`: Usernames allowed to call the server, exact match, for example `system:serviceaccount:openstack:openstackassistant-assistant`. Required and non-empty when enabled.
+- `cache_ttl_seconds`: Seconds to cache TokenReview results (positive and negative), keyed by the SHA-256 of the token. Entries never outlive the token's `exp`. `0` disables the cache. Default `60`.
+- `cache_max_size`: Maximum number of cached results (LRU). Default `1024`.
+- `timeout_seconds`: Timeout for TokenReview requests. Default `5`.
+- `kubeconfig`: kubeconfig file to use instead of the in-cluster ServiceAccount credentials, for testing outside a pod. Supports token, `tokenFile` and client certificate users (no exec plugins). Default unset (in-cluster).
+
+```yaml
+auth:
+  enabled: true
+  type: kubernetes_tokenreview
+  token_review_audience: openstackclient-mcp.openstack.svc
+  allowed_service_accounts:
+    - system:serviceaccount:openstack:openstackassistant-assistant
+  cache_ttl_seconds: 60
+```
+
+Responses:
+- `401` with `WWW-Authenticate: Bearer realm="lightspeed-mcps"` if the header is missing or malformed, the token is not authenticated, or the TokenReview doesn't confirm the audience (an empty audience list is rejected).
+- `403` if the token is valid but its subject isn't allowed, or if the request uses an MCP session id created by a different subject.
+- `503` if the kube-apiserver can't be reached, times out or returns an error. Requests are never let through in that case.
+
+Startup fails if `enabled` is `true` and the audience or allow-list is missing, if `mcp_transport_security.token` is also set, or if no in-cluster or kubeconfig credentials can be loaded. The authenticated username is included in the audit log line of every tool call. Tokens are never logged.
+
+Session binding is tracked per worker process. The server runs in stateless HTTP mode, so no session ids are issued today.
+
+### Required RBAC
+
+The server's ServiceAccount (`openstackclient-<clientName>` in an `OpenStackClient` pod) must be allowed to `create` `tokenreviews.authentication.k8s.io`. The usual way to do this is to bind it to the built-in `system:auth-delegator` ClusterRole:
+
+```bash
+oc create clusterrolebinding openstackclient-<clientName>-auth-delegator \
+  --clusterrole=system:auth-delegator \
+  --serviceaccount=<namespace>:openstackclient-<clientName>
+```
+
+To test by hand, create a token for a caller ServiceAccount with the right audience:
+
+```bash
+TOKEN=$(oc create token openstackassistant-assistant --audience=openstackclient-mcp.openstack.svc)
+curl -H "Authorization: Bearer $TOKEN" ...
+```
 
 ## OpenStack
 

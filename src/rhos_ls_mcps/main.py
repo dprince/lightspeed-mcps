@@ -15,7 +15,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.routing import Mount
 
 from rhos_ls_mcps import auth as auth_module
-from rhos_ls_mcps import extra_endpoints, oc, osc, settings, utils
+from rhos_ls_mcps import extra_endpoints, k8s_auth, oc, osc, settings, utils
 from rhos_ls_mcps import logging as mcp_logging
 
 logger = logging.getLogger(__name__)
@@ -59,9 +59,20 @@ def create_app():
     config = settings.load_config()
     mcp_osp, mcp_ocp = initialize(config)
 
+    # Load the Kubernetes credentials before serving anything so that a
+    # misconfiguration fails startup instead of serving unauthenticated.
+    auth_middleware = None
+    token_review_client = None
+    if config.auth.enabled:
+        auth_middleware, token_review_client = k8s_auth.create_middleware_factory(
+            config.auth
+        )
+
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette):
         async with contextlib.AsyncExitStack() as stack:
+            if token_review_client:
+                stack.push_async_callback(token_review_client.aclose)
             if mcp_osp:
                 await stack.enter_async_context(mcp_osp.session_manager.run())
             if mcp_ocp:
@@ -89,9 +100,14 @@ def create_app():
 
     starlette_app = Starlette(routes=routes, lifespan=lifespan)
 
+    # Authenticate callers before the request reaches the MCP apps (and
+    # therefore before any MCP session is created). It goes inside the CORS
+    # middleware so that error responses still carry the CORS headers.
+    inner_app = auth_middleware(starlette_app) if auth_middleware else starlette_app
+
     # Wrap ASGI application with CORS middleware to allow browser-based clients to work
     app = CORSMiddleware(
-        starlette_app,
+        inner_app,
         allow_origins=["*"],
         allow_methods=["GET", "POST", "DELETE"],
         allow_headers=["*"],

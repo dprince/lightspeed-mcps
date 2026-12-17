@@ -10,11 +10,16 @@ from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
+# ASGI scope key where k8s_auth stores the authenticated caller's username.
+# Defined here to avoid an import cycle (k8s_auth imports settings).
+AUTHENTICATED_USER_SCOPE_KEY = "rhos_ls_mcps.authenticated_user"
+
 
 @dataclass(frozen=True)
 class LoggerContext:
     request_id: str = "-"
     client_id: str = "-"
+    user: str = "-"
 
 
 ctx: ContextVar[LoggerContext] = ContextVar("ctx", default=LoggerContext())
@@ -25,6 +30,7 @@ class InjectFilter(logging.Filter):
         ctx_value = ctx.get()
         record.request_id = ctx_value.request_id
         record.client_id = ctx_value.client_id
+        record.user = ctx_value.user
         return True
 
 
@@ -50,12 +56,19 @@ def tool_logger(func: Callable[..., Any]) -> Callable[..., Any]:
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         # ctx.request_id is always 2, so it's useless
         request_id = str(uuid4())
+        client_id = "-"
+        user = "-"
         if "ctx" in kwargs:
-            meta = kwargs["ctx"].request_context.meta
+            request_context = kwargs["ctx"].request_context
+            meta = request_context.meta
             client_id = (meta or {}).get("client_id") or "-"
-        else:
-            client_id = "-"
-        ctx.set(LoggerContext(request_id=request_id, client_id=client_id))
+            request = getattr(request_context, "request", None)
+            scope = getattr(request, "scope", None)
+            if isinstance(scope, dict):
+                user = scope.get(AUTHENTICATED_USER_SCOPE_KEY) or "-"
+        ctx.set(LoggerContext(request_id=request_id, client_id=client_id, user=user))
+
+        logger.info(f"Tool call {func.__name__} by user={user} client_id={client_id}")
 
         logger.debug(f"Running {func.__name__} with args: {args} and kwargs: {kwargs}")
         try:

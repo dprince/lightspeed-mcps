@@ -8,8 +8,8 @@ from uuid import uuid4
 
 import httpx2
 
+from rhos_ls_mcps import k8s_auth, main, oc, osc, settings, utils
 from rhos_ls_mcps import logging as mcp_logging
-from rhos_ls_mcps import main, oc, osc, settings, utils
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2026-07-28")
 ENDPOINTS = (
@@ -50,8 +50,11 @@ class MCPHTTPTests(unittest.IsolatedAsyncioTestCase):
     @asynccontextmanager
     async def client(self):
         app = main.create_app()
+        starlette_app = app.app
+        while not hasattr(starlette_app, "router"):  # Skip auth middleware
+            starlette_app = starlette_app.app
         async with (
-            app.app.router.lifespan_context(app.app),
+            starlette_app.router.lifespan_context(starlette_app),
             httpx2.AsyncClient(
                 transport=httpx2.ASGITransport(app=app),
                 base_url="http://mcp.example.test",
@@ -312,4 +315,132 @@ class MCPHTTPTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(
             RuntimeError, "Both OpenStack and OpenShift services are disabled"
         ):
+            main.create_app()
+
+
+class MCPTokenReviewTests(MCPHTTPTests):
+    """Same MCP flows with Kubernetes TokenReview caller authentication."""
+
+    AUDIENCE = "client-mcp.openstack.svc"
+    ALLOWED = "system:serviceaccount:openstack:openstackassistant-assistant"
+
+    def setUp(self):
+        super().setUp()
+        self.config.auth = settings.CallerAuthSettings(
+            enabled=True,
+            token_review_audience=self.AUDIENCE,
+            allowed_service_accounts=[self.ALLOWED],
+        )
+        self.enterContext(
+            patch.object(
+                k8s_auth,
+                "load_kube_connection",
+                return_value=k8s_auth.KubeConnection(
+                    server="https://kube.example.test",
+                    verify=False,
+                    token_provider=lambda: "server-token",
+                ),
+            )
+        )
+        self.reviews = {
+            "good": k8s_auth.TokenReviewStatus(True, self.ALLOWED, (self.AUDIENCE,)),
+            "intruder": k8s_auth.TokenReviewStatus(
+                True, "system:serviceaccount:openstack:intruder", (self.AUDIENCE,)
+            ),
+            "no-audience": k8s_auth.TokenReviewStatus(True, self.ALLOWED, ()),
+        }
+
+        async def review(client, token, audience):
+            self.assertEqual(audience, self.AUDIENCE)
+            if token == "down":  # noqa: S105
+                raise k8s_auth.TokenReviewError("timeout")
+            return self.reviews.get(token, k8s_auth.TokenReviewStatus(False, None, ()))
+
+        self.review = self.enterContext(
+            patch.object(
+                k8s_auth.TokenReviewClient,
+                "review",
+                side_effect=review,
+                autospec=True,
+            )
+        )
+
+    async def post(self, client, path, method, params=None, version=None, headers=None):
+        headers = {"Authorization": "Bearer good", **(headers or {})}
+        return await super().post(
+            client, path, method, params, version or PROTOCOL_VERSIONS[0], headers
+        )
+
+    async def test_bearer_authentication_and_health(self):
+        # Covered by the TokenReview tests below
+        pass
+
+    async def test_rejects_unauthenticated_requests(self):
+        async with self.client() as client:
+            response = await client.get("/health")
+            self.assertEqual(response.status_code, 200)
+            for path, _, _ in ENDPOINTS:
+                for http_method in ("GET", "POST", "DELETE"):
+                    for headers, status in (
+                        ({}, 401),
+                        ({"Authorization": "Basic Zm9vOmJhcg=="}, 401),
+                        ({"Authorization": "Bearer invalid"}, 401),
+                        ({"Authorization": "Bearer no-audience"}, 401),
+                        ({"Authorization": "Bearer intruder"}, 403),
+                        ({"Authorization": "Bearer down"}, 503),
+                    ):
+                        with self.subTest(
+                            path=path, method=http_method, headers=headers
+                        ):
+                            response = await client.request(
+                                http_method,
+                                path,
+                                headers=headers,
+                                json={
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "method": "tools/list",
+                                },
+                            )
+                            self.assertEqual(response.status_code, status)
+                            self.assertNotIn("mcp-session-id", response.headers)
+                            if status == 401:
+                                self.assertTrue(
+                                    response.headers["www-authenticate"].startswith(
+                                        'Bearer realm="lightspeed-mcps"'
+                                    )
+                                )
+        self.command.assert_not_awaited()
+        self.shell.assert_not_awaited()
+
+    async def test_tool_calls_see_authenticated_user(self):
+        users = []
+
+        async def run(*args):
+            users.append(mcp_logging.ctx.get().user)
+            return 0, "output", ""
+
+        self.command.side_effect = run
+        self.shell.side_effect = run
+        async with self.client() as client:
+            for path, tool_name, _ in ENDPOINTS:
+                with self.assertLogs(mcp_logging.logger, "INFO") as logs:
+                    response = await self.post(
+                        client,
+                        path,
+                        "tools/call",
+                        {"name": tool_name, "arguments": {"command_str": "get pods"}},
+                        headers=self.credentials,
+                    )
+                self.assertFalse(self.result(response).get("isError", False))
+                self.assertIn(f"user={self.ALLOWED}", "\n".join(logs.output))
+        self.assertEqual(users, [self.ALLOWED, self.ALLOWED])
+        # Results are cached, so a single TokenReview was needed
+        self.assertEqual(self.review.await_count, 1)
+
+    async def test_startup_fails_without_credentials(self):
+        k8s_auth.load_kube_connection.side_effect = k8s_auth.KubeConfigError(
+            "no credentials"
+        )
+        with self.assertRaisesRegex(k8s_auth.KubeConfigError, "no credentials"):
             main.create_app()

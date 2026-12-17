@@ -40,6 +40,20 @@ openshift:
 #  ssl_keyfile_password: null
 #  ssl_ca_certs: null
 
+# Caller authentication with Kubernetes ServiceAccount tokens (TokenReview).
+# Can't be combined with mcp_transport_security.token.
+#auth:
+#  enabled: true
+#  type: kubernetes_tokenreview
+#  token_review_audience: openstackclient-mcp.openstack.svc
+#  allowed_service_accounts:
+#    - system:serviceaccount:openstack:openstackassistant-assistant
+#  cache_ttl_seconds: 60
+#  cache_max_size: 1024
+#  timeout_seconds: 5
+#  # Default is the in-cluster configuration
+#  kubeconfig: /path/to/kubeconfig
+
 mcp_transport_security:
     token: supersecret
     enable_dns_rebinding_protection: false

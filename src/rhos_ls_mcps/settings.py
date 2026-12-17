@@ -1,5 +1,6 @@
 import logging
 import os
+from typing import Literal
 
 import yaml
 from pydantic import Field, model_validator
@@ -115,6 +116,59 @@ class TransportSecuritySettings(BaseSettings):
     )
 
 
+class CallerAuthSettings(BaseSettings):
+    """Authentication of the callers of the MCP server (the `auth` section)."""
+
+    enabled: bool = Field(
+        default=False, description="Require caller authentication (default: false)"
+    )
+    type: Literal["kubernetes_tokenreview"] = Field(
+        default="kubernetes_tokenreview",
+        description="Authentication type. Only kubernetes_tokenreview is supported",
+    )
+    token_review_audience: str | None = Field(
+        default=None,
+        description="Audience the ServiceAccount token must be bound to",
+    )
+    allowed_service_accounts: list[str] = Field(
+        default=[],
+        description=(
+            "Usernames allowed to call the server, exact match. For example: "
+            "system:serviceaccount:<namespace>:<name>"
+        ),
+    )
+    cache_ttl_seconds: int = Field(
+        default=60,
+        ge=0,
+        description="Seconds to cache TokenReview results (0 disables the cache)",
+    )
+    cache_max_size: int = Field(
+        default=1024, ge=1, description="Maximum number of cached TokenReview results"
+    )
+    timeout_seconds: float = Field(
+        default=5, gt=0, description="Timeout for TokenReview requests"
+    )
+    kubeconfig: str | None = Field(
+        default=None,
+        description="kubeconfig file to use instead of the in-cluster configuration",
+    )
+
+    @model_validator(mode="after")
+    def check_required_when_enabled(self) -> "CallerAuthSettings":
+        if not self.enabled:
+            return self
+        if not (self.token_review_audience or "").strip():
+            raise ValueError(
+                "auth.token_review_audience is required when auth.enabled is true"
+            )
+        if not [sa for sa in self.allowed_service_accounts if sa.strip()]:
+            raise ValueError(
+                "auth.allowed_service_accounts must be a non-empty list when "
+                "auth.enabled is true"
+            )
+        return self
+
+
 class Settings(BaseSettings):
     ip: str = Field(default="127.0.0.1", description="IP address to bind to")
     port: int = Field(default=8080, description="Port to bind to")
@@ -143,6 +197,18 @@ class Settings(BaseSettings):
     tls: TLSSettings = Field(
         default=TLSSettings(), description="Incoming TLS settings for the MCP server"
     )
+    auth: CallerAuthSettings = Field(
+        default=CallerAuthSettings(), description="Caller authentication settings"
+    )
+
+    @model_validator(mode="after")
+    def check_single_bearer_auth(self) -> "Settings":
+        if self.auth.enabled and self.mcp_transport_security.token:
+            raise ValueError(
+                "auth.enabled cannot be combined with mcp_transport_security.token "
+                "(MCP_SECURITY_TOKEN): both use the Authorization header"
+            )
+        return self
 
 
 def load_config():
